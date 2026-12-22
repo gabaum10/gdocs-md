@@ -3,8 +3,8 @@
 Another tool may share the file, so what happens here is a contract with
 it (AGENTS.md, "Sharing the token file"): an exclusive `flock` on
 `<real path of token.json>.lock`, and a save that replaces the file in one
-step, keeping its owner, group and mode where the process is allowed to
-(see `_match_access`; ACLs are not kept).
+step. A save can narrow who can read the file, but does not widen it (see
+`_match_access`).
 
 Standard library only, so `auth` can import it without loading google-auth.
 """
@@ -12,6 +12,7 @@ Standard library only, so `auth` can import it without loading google-auth.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import stat
@@ -32,6 +33,10 @@ _TEMP_SUFFIX = ".tmp"
 # A temp file this old is from a save that was killed; a younger one may
 # still be a write in progress.
 _STALE_TEMP_SECONDS = 3600
+
+_ACL_XATTR = "system.posix_acl_access"
+# What getxattr says when there is no ACL, or the filesystem has none to give.
+_NO_ACL_ERRNOS = {getattr(errno, name, None) for name in ("ENODATA", "ENOTSUP", "ENOSYS")}
 
 
 def warn(message: str) -> None:
@@ -120,18 +125,33 @@ def sweep_stale_temps(token_path: Path) -> None:
             warn(f"Cannot remove a stale token temp file: {e}")
 
 
-def _match_access(fd: int, before, require_same_owner: bool) -> None:
-    """Give the new file the owner, group and mode of the one it replaces,
-    or 0600 if there is none.
+def _has_acl(file) -> bool:
+    """Whether `file` (a path or a descriptor) has a POSIX access ACL. False
+    where that can't be told: no xattr call, or none on this filesystem. Any
+    other failure counts as yes, which can only narrow access."""
+    if not hasattr(os, "getxattr"):
+        return False
+    try:
+        os.getxattr(file, _ACL_XATTR)
+    except OSError as e:
+        return e.errno not in _NO_ACL_ERRNOS
+    return True
 
-    If the group can't be kept, the group bits are cleared rather than
-    handed to whatever group the new file has. An owner that can't be kept
+
+def _match_access(fd: int, path: Path, before, require_same_owner: bool) -> None:
+    """Give the new file the owner, group and mode of the one at `path`, or
+    0600 if there is none.
+
+    A save can narrow access, never widen it. The new file is for its owner
+    only if the group can't be kept, or if the old file had a POSIX ACL:
+    ACLs aren't copied, and with one the mode's group bits are the ACL mask,
+    not what the group could do. An ACL the folder hands the new file is
+    removed before the mode could switch it on. An owner that can't be kept
     raises when `require_same_owner`; otherwise the file becomes this
-    process's.
+    process's, and so readable by whoever is logging in.
 
-    Only the mode is carried over, not ACLs or extended attributes. On a
-    file that had an ACL, the mode's group bits are the ACL mask, so the new
-    file can give its group more access than the old ACL did.
+    ACLs are only visible through Linux's xattr call. Elsewhere, and on a
+    filesystem without them, the mode alone decides.
     """
     mode = 0o600 if before is None else stat.S_IMODE(before.st_mode)
     if before is not None and hasattr(os, "fchown"):
@@ -148,11 +168,22 @@ def _match_access(fd: int, before, require_same_owner: bool) -> None:
                     os.fchown(fd, -1, before.st_gid)
                 now = os.fstat(fd)
             if now.st_gid != before.st_gid:
-                mode &= ~stat.S_IRWXG
+                # Others too: the old group's members may now count as others.
+                mode &= stat.S_IRWXU
                 warn(
                     f"Saving the token file, but cannot keep group {before.st_gid}; "
-                    f"the new file gives group {now.st_gid} no access."
+                    "the new file gives no access to anyone but its owner."
                 )
+    if before is not None and _has_acl(path):
+        mode &= stat.S_IRWXU
+        warn("The token file has an ACL, which is not copied; the new file is for its owner only.")
+    # With no group bits an inherited ACL's mask is empty, so it grants nothing.
+    if mode & stat.S_IRWXG and _has_acl(fd):
+        try:
+            os.removexattr(fd, _ACL_XATTR)
+        except OSError as e:
+            mode &= stat.S_IRWXU
+            warn(f"Cannot remove the ACL on the new token file ({e}); it is for its owner only.")
     if hasattr(os, "fchmod"):
         os.fchmod(fd, mode)
 
@@ -173,7 +204,7 @@ def write_token(token_path: Path, data: dict, *, require_same_owner: bool = True
     fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            _match_access(f.fileno(), before, require_same_owner)
+            _match_access(f.fileno(), path, before, require_same_owner)
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
