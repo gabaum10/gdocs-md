@@ -2,6 +2,7 @@
 what a save keeps, and what `auth login` does. No live Google calls -- the
 refresh and the consent flow are both faked, and every token is made up."""
 
+import errno
 import json
 import os
 import stat
@@ -247,22 +248,6 @@ def test_refresh_keeps_the_file_group(tmp_path, monkeypatch):
     assert path.stat().st_gid == others[0]
 
 
-def test_a_group_that_cannot_be_kept_still_saves_and_warns(tmp_path, monkeypatch, capsys):
-    config = _config(tmp_path)
-    path = _write_token(config, expiry=_past())
-    _fake_refresh(monkeypatch)
-
-    def refused(fd, uid, gid):
-        raise PermissionError("not a member of that group")
-
-    monkeypatch.setattr(os, "fchown", refused)
-
-    auth.load_credentials(config, "a")
-
-    assert _read(path)["token"] == "new-token"
-    assert "cannot keep group" in capsys.readouterr().err
-
-
 def test_a_lock_that_stays_held_is_waited_for_then_skipped(tmp_path, monkeypatch, capsys):
     config = _config(tmp_path)
     path = _write_token(config, expiry=_past())
@@ -369,6 +354,138 @@ def test_login_repairs_a_corrupt_token_file(tmp_path, monkeypatch):
     auth.run_login_flow(config, "a")
 
     assert _read(path)["token"] == "login-token"
+
+
+# --- ownership the save cannot keep ---------------------------------------
+# Root and a second user aren't available here, so `os.stat` is made to report
+# someone else's uid or gid on the token file, and `os.fchown` to refuse.
+
+NOT_PERMITTED = PermissionError(errno.EPERM, "Operation not permitted")
+UNMAPPED_ID = OSError(errno.EINVAL, "Invalid argument")  # a user namespace
+
+
+def _report_owner(patch, path, uid=None, gid=None):
+    real_stat = os.stat
+    target = os.path.realpath(path)
+
+    def fake(file, *args, **kwargs):
+        result = real_stat(file, *args, **kwargs)
+        if isinstance(file, int) or os.fspath(file) != target:
+            return result
+        fields = list(result)
+        if uid is not None:
+            fields[stat.ST_UID] = uid
+        if gid is not None:
+            fields[stat.ST_GID] = gid
+        return os.stat_result(fields)
+
+    patch.setattr(os, "stat", fake)
+
+
+def _refuse_fchown(patch, error, group_alone_works=False):
+    real_fchown = os.fchown
+
+    def fake(fd, uid, gid):
+        if group_alone_works and uid == -1:
+            return real_fchown(fd, uid, gid)
+        raise error
+
+    patch.setattr(os, "fchown", fake)
+
+
+@pytest.mark.parametrize("error", [NOT_PERMITTED, UNMAPPED_ID], ids=["EPERM", "EINVAL"])
+@pytest.mark.parametrize("mode", [0o640, 0o660])
+def test_a_group_that_cannot_be_kept_loses_the_group_bits(tmp_path, monkeypatch, capsys, mode, error):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    path.chmod(mode)
+    _fake_refresh(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _report_owner(patch, path, gid=os.getegid() + 1)
+        _refuse_fchown(patch, error)
+        auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    err = capsys.readouterr().err
+    assert "cannot keep group" in err
+    assert "no access" in err
+
+
+def test_an_ownership_error_keeps_the_mode_when_the_group_is_already_right(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    path.chmod(0o640)
+    _fake_refresh(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _refuse_fchown(patch, NOT_PERMITTED)
+        auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert "cannot keep group" not in capsys.readouterr().err
+
+
+def test_login_over_another_users_file_keeps_the_group_it_can_set(tmp_path, monkeypatch, capsys):
+    others = [gid for gid in os.getgroups() if gid != os.getegid()]
+    if not others:
+        pytest.skip("needs a second group")
+    config = _config(tmp_path)
+    path = _write_token(config)
+    path.chmod(0o640)
+    os.chown(path, -1, others[0])
+    _fake_login(monkeypatch, config)
+
+    with monkeypatch.context() as patch:
+        _report_owner(patch, path, uid=os.geteuid() + 1)
+        _refuse_fchown(patch, NOT_PERMITTED, group_alone_works=True)
+        auth.run_login_flow(config, "a")
+
+    assert _read(path)["token"] == "login-token"
+    assert path.stat().st_gid == others[0]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    err = capsys.readouterr().err
+    assert "another user" in err
+    assert "cannot keep group" not in err
+
+
+@pytest.mark.parametrize("error", [NOT_PERMITTED, UNMAPPED_ID], ids=["EPERM", "EINVAL"])
+def test_login_over_another_users_file_and_group_still_saves(tmp_path, monkeypatch, capsys, error):
+    config = _config(tmp_path)
+    path = _write_token(config)
+    path.chmod(0o640)
+    _fake_login(monkeypatch, config)
+
+    with monkeypatch.context() as patch:
+        _report_owner(patch, path, uid=os.geteuid() + 1, gid=os.getegid() + 1)
+        _refuse_fchown(patch, error)
+        auth.run_login_flow(config, "a")
+
+    assert _read(path)["token"] == "login-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    err = capsys.readouterr().err
+    assert "another user" in err
+    assert "no access" in err
+
+
+@pytest.mark.parametrize("error", [NOT_PERMITTED, UNMAPPED_ID], ids=["EPERM", "EINVAL"])
+def test_refresh_does_not_change_the_owner(tmp_path, monkeypatch, capsys, error):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    before = path.read_text()
+    _fake_refresh(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _report_owner(patch, path, uid=os.geteuid() + 1)
+        _refuse_fchown(patch, error, group_alone_works=True)
+        creds = auth.load_credentials(config, "a")
+
+    assert creds.token == "new-token"
+    assert path.read_text() == before
+    assert list(path.parent.glob(".token-*.tmp")) == []
+    assert "could not persist" in capsys.readouterr().err
 
 
 # --- two real processes ---------------------------------------------------
