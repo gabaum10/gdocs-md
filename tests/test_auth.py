@@ -1,5 +1,6 @@
 """auth.py: expiry loading/proactive refresh, the unwritable-token
 best-effort persist, and atomic/0600-from-creation token writes.
+What happens when another tool shares the file: test_token_sharing.py.
 No live Google calls -- refresh itself is monkeypatched onto
 Credentials.refresh."""
 
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from gdocs_md import auth
+from gdocs_md import auth, token_file
 from gdocs_md.config import resolve_config
 from gdocs_md.errors import AuthOrConfigError
 
@@ -95,10 +96,10 @@ def test_unwritable_token_after_refresh_warns_not_errors(tmp_path, monkeypatch, 
 
     monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", fake_refresh)
 
-    def boom_write(path, data):
+    def boom_write(path, data, **kwargs):
         raise OSError("Permission denied")
 
-    monkeypatch.setattr(auth, "_write_token_atomically", boom_write)
+    monkeypatch.setattr(token_file, "write_token", boom_write)
 
     creds = auth.load_credentials(config, "a")  # must NOT raise
     assert creds.token == "new-token"
@@ -117,16 +118,16 @@ def test_malformed_expiry_falls_back_to_none(tmp_path, monkeypatch):
     assert creds.token == "old-token"
 
 
-def test_write_token_atomically_creates_0600_from_the_start(tmp_path):
+def test_write_token_creates_0600_from_the_start(tmp_path):
     path = tmp_path / "sub" / "token.json"
-    auth._write_token_atomically(path, {"token": "x"})
+    token_file.write_token(path, {"token": "x"})
     mode = stat.S_IMODE(os.stat(path).st_mode)
     assert mode == 0o600
     assert json.loads(path.read_text()) == {"token": "x"}
 
 
-def test_write_token_atomically_leaves_no_temp_file_behind(tmp_path):
+def test_write_token_leaves_no_temp_file_behind(tmp_path):
     path = tmp_path / "token.json"
-    auth._write_token_atomically(path, {"token": "x"})
+    token_file.write_token(path, {"token": "x"})
     leftovers = [p for p in tmp_path.iterdir() if p.name != "token.json"]
     assert leftovers == []

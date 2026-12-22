@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.1.2] - 2026-12-22
+
+### Fixed
+- Another tool that shares a `token.json` and `gdocs-md` could overwrite
+  each other's fresh grant. Refreshes and logins now take an exclusive lock
+  on `<real path of token.json>.lock`, and a refresh first adopts a live
+  token the other process just saved. See "Sharing the token file" in
+  `AGENTS.md`.
+- A save after a refresh wrote back the copy read before it, losing fields
+  added in the meantime and undoing a re-login made during the refresh. It
+  now re-reads the file, changes only the token fields, and leaves a
+  re-authorized file alone.
+- A refresh started by the HTTP transport (on a 401) was never saved.
+- A save replaced a symlinked `token.json` with a regular file, and reset
+  its mode to `0600` and its group to the process's own. The link, mode and
+  group are now kept; a new file is still created `0600`. A save can narrow
+  access, never widen it: where the group can't be kept, or the file has a
+  POSIX ACL (ACLs are not copied), the new file is for its owner only, and
+  a warning says so.
+- An `expiry` carrying a timezone offset was converted to local time, not
+  UTC, and one ending in `Z` was ignored on Python 3.10.
+
+### Changed
+- `auth login` keeps fields in an existing `token.json` that it doesn't
+  write itself.
+- A refresh now deletes `.token-*.tmp` files over an hour old from the
+  token's folder.
+
 ## [0.1.1] - 2026-09-25
 
 ### Changed

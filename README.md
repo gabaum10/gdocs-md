@@ -24,7 +24,7 @@ install whatever anyone else eventually registers under it). Install from
 git, pinned to a release tag:
 
 ```sh
-uv tool install git+https://github.com/gabaum10/gdocs-md@v0.1.1
+uv tool install git+https://github.com/gabaum10/gdocs-md@v0.1.2
 ```
 
 Or from a local checkout:
