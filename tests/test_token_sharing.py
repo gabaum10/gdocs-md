@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import textwrap
@@ -394,7 +395,7 @@ def _refuse_fchown(patch, error, group_alone_works=False):
 
 
 @pytest.mark.parametrize("error", [NOT_PERMITTED, UNMAPPED_ID], ids=["EPERM", "EINVAL"])
-@pytest.mark.parametrize("mode", [0o640, 0o660])
+@pytest.mark.parametrize("mode", [0o640, 0o660, 0o604])
 def test_a_group_that_cannot_be_kept_loses_the_group_bits(tmp_path, monkeypatch, capsys, mode, error):
     config = _config(tmp_path)
     path = _write_token(config, expiry=_past())
@@ -486,6 +487,122 @@ def test_refresh_does_not_change_the_owner(tmp_path, monkeypatch, capsys, error)
     assert path.read_text() == before
     assert list(path.parent.glob(".token-*.tmp")) == []
     assert "could not persist" in capsys.readouterr().err
+
+
+# --- ACLs -----------------------------------------------------------------
+# Real POSIX ACLs, written as the raw extended attribute so no `setfacl` is
+# needed. Skipped, with the reason, where the temp filesystem takes none.
+
+ACCESS_ACL = "system.posix_acl_access"
+DEFAULT_ACL = "system.posix_acl_default"
+
+
+def _set_acl(path, name, group_perm, other_perm=0):
+    """Owner rw, one other user read, mask read."""
+    if not hasattr(os, "setxattr"):
+        pytest.skip("real-ACL test not run: no xattr call on this platform")
+    nobody_in_particular = 0xFFFFFFFF
+    entries = [
+        (0x01, 6, nobody_in_particular),  # owner
+        (0x02, 4, os.geteuid() + 1),  # a named user
+        (0x04, group_perm, nobody_in_particular),  # owning group
+        (0x10, 4, nobody_in_particular),  # mask
+        (0x20, other_perm, nobody_in_particular),  # everyone else
+    ]
+    blob = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(path, name, blob)
+    except OSError as e:
+        if e.errno != errno.ENOTSUP:
+            raise
+        pytest.skip(f"real-ACL test not run: the temp filesystem takes no POSIX ACL ({e})")
+
+
+@pytest.mark.parametrize("other_perm", [0, 4], ids=["0640", "0644"])
+def test_a_file_with_an_acl_is_saved_for_its_owner_only(tmp_path, monkeypatch, capsys, other_perm):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    _set_acl(path, ACCESS_ACL, group_perm=0, other_perm=other_perm)
+    # The mode shows group read, but that is the mask: the group itself has none.
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640 | other_perm
+    _fake_refresh(monkeypatch)
+
+    auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    err = capsys.readouterr().err
+    assert "ACL" in err
+    assert "owner only" in err
+
+
+def test_login_over_a_file_with_an_acl_saves_it_for_its_owner_only(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    path = _write_token(config)
+    _set_acl(path, ACCESS_ACL, group_perm=0)
+    _fake_login(monkeypatch, config)
+
+    auth.run_login_flow(config, "a")
+
+    assert _read(path)["token"] == "login-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "ACL" in capsys.readouterr().err
+
+
+def test_an_acl_the_folder_hands_the_new_file_is_not_switched_on(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    path.chmod(0o640)
+    # Set after the file exists: the old file has no ACL, its replacement would.
+    _set_acl(path.parent, DEFAULT_ACL, group_perm=4)
+    _fake_refresh(monkeypatch)
+
+    auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert ACCESS_ACL not in os.listxattr(path)
+
+
+@pytest.mark.parametrize("answer", ["no-xattr-call", errno.ENOTSUP, errno.ENODATA])
+def test_where_there_is_no_acl_to_find_the_mode_is_kept(tmp_path, monkeypatch, capsys, answer):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    path.chmod(0o640)
+    _fake_refresh(monkeypatch)
+
+    with monkeypatch.context() as patch:
+        if answer == "no-xattr-call":
+            patch.delattr(os, "getxattr", raising=False)
+        else:
+
+            def cannot_say(*args, **kwargs):
+                raise OSError(answer, os.strerror(answer))
+
+            patch.setattr(os, "getxattr", cannot_say, raising=False)
+        auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert capsys.readouterr().err == ""
+
+
+def test_an_acl_that_cannot_be_read_counts_as_one(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    path = _write_token(config, expiry=_past())
+    path.chmod(0o640)
+    _fake_refresh(monkeypatch)
+
+    def refused(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getxattr", refused, raising=False)
+        auth.load_credentials(config, "a")
+
+    assert _read(path)["token"] == "new-token"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert "ACL" in capsys.readouterr().err
 
 
 # --- two real processes ---------------------------------------------------
