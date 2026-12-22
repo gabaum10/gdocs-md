@@ -22,11 +22,12 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
+from . import token_file
 from .config import Config
 from .errors import AuthOrConfigError
+from .token_file import parse_expiry as _parse_expiry
 
 SCOPES = [
     "openid",
@@ -41,6 +42,10 @@ SCOPES = [
 _REDIRECT_URIS = ["http://localhost:8085/", "http://localhost"]
 
 DEFAULT_LOGIN_TIMEOUT = 180.0
+
+# How long to wait on another process's lock before going ahead anyway.
+# Kept short: callers of this tool often run it under their own timeout.
+_LOCK_WAIT_SECONDS = 10.0
 
 
 def load_oauth_client(config: Config) -> tuple[str, str]:
@@ -80,51 +85,26 @@ def load_oauth_client(config: Config) -> tuple[str, str]:
 
 def _load_token_data(token_path: Path) -> dict:
     try:
-        with open(token_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+        return token_file.read_token(token_path)
+    except (OSError, ValueError) as e:
         raise AuthOrConfigError(f"Failed to read token file '{token_path}': {e}") from e
 
 
-def _parse_expiry(token_data: dict):
-    """`google.oauth2.credentials.Credentials.expiry` must be an
-    offset-naive UTC datetime (see `google.auth._helpers.utcnow`) or None.
-    Returns None on anything unparseable -- a bad/missing expiry falls
-    back to "never expires per this field", which is exactly today's
-    behavior, not a new failure mode."""
-    raw = token_data.get("expiry")
-    if not raw:
-        return None
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(tz=None).replace(tzinfo=None)
-        return dt
-    except (ValueError, TypeError):
-        return None
-
-
-def _write_token_atomically(token_path: Path, token_data: dict):
-    """Write the token file atomically AND restrictively-permissioned from
-    the moment it exists -- never a plain `open()` followed by a separate
-    `chmod` afterward, which leaves a window where the file exists at the
-    process umask's (looser) default permissions before the chmod call
-    lands."""
-    import tempfile
-
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(token_path.parent), prefix=".token-", suffix=".tmp")
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(token_data, f, indent=2)
-        os.replace(tmp_path, token_path)
-    except Exception:
+def _save_login(token_path: Path, grant: dict) -> None:
+    """Save a fresh grant from `auth login`, under the same lock a refresh
+    takes. The login wins: it overwrites every field it owns, and a refresh
+    of the old grant will find a different refresh token and back off.
+    Fields it doesn't own are kept."""
+    # The lock file needs its folder to exist, on a first login too.
+    Path(os.path.realpath(token_path)).parent.mkdir(parents=True, exist_ok=True)
+    with token_file.token_lock(token_path, _LOCK_WAIT_SECONDS):
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            data = token_file.read_token(token_path)
+        except (OSError, ValueError):
+            data = {}  # missing or broken: logging in is how it gets repaired
+        data.pop("expiry", None)  # the old grant's, if this one has none
+        data.update(grant)
+        token_file.write_token(token_path, data, require_same_owner=False)
 
 
 def load_credentials(config: Config, account: str):
@@ -140,14 +120,19 @@ def load_credentials(config: Config, account: str):
     token is never written back. Loading expiry makes the proactive path
     here the one that actually runs.
 
-    If persisting a successful refresh fails (the token file isn't
-    writable -- e.g. deployed group-read-only), that is NOT an error: warn
-    once on stderr and keep going with the in-memory refreshed token. The
-    call that needed the refresh still succeeds; only the next call will
-    need to refresh again too, which is a cost, not a failure.
+    Every refresh, this one and any the HTTP transport starts later, takes
+    the token file's lock, adopts a live token another process just saved,
+    and otherwise refreshes and saves (see `saved_credentials`).
+
+    If persisting a successful refresh fails (the token's folder isn't
+    writable, say), that is NOT an error: warn on stderr and keep going
+    with the in-memory refreshed token. The call that needed the refresh
+    still succeeds; only the next call will need to refresh again too,
+    which is a cost, not a failure.
     """
     from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
+
+    from .saved_credentials import SavedCredentials
 
     token_path = config.token_path(account)
     if not token_path.exists():
@@ -160,7 +145,7 @@ def load_credentials(config: Config, account: str):
     token_scopes = token_data.get("scopes") or None
 
     try:
-        creds = Credentials(
+        creds = SavedCredentials(
             token=token_data.get("token"),
             refresh_token=token_data.get("refresh_token"),
             token_uri=token_data.get("token_uri", "https://oauth2.googleapis.com/token"),
@@ -170,20 +155,12 @@ def load_credentials(config: Config, account: str):
             expiry=_parse_expiry(token_data),
         )
 
+        creds.token_path = token_path
+        creds.account = account
+        creds.lock_wait_seconds = _LOCK_WAIT_SECONDS
+
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            token_data["token"] = creds.token
-            if creds.expiry:
-                token_data["expiry"] = creds.expiry.isoformat()
-            try:
-                _write_token_atomically(token_path, token_data)
-            except OSError as e:
-                print(
-                    f"[Warning] Refreshed the token for '{account}' but could not "
-                    f"persist it to {token_path}: {e}. Continuing with the "
-                    "in-memory token; the next call will refresh again.",
-                    file=sys.stderr,
-                )
 
         return creds
     except AuthOrConfigError:
@@ -304,7 +281,7 @@ def run_login_flow(
     if creds.expiry:
         token_data["expiry"] = creds.expiry.isoformat()
 
-    _write_token_atomically(config.token_path(account), token_data)
+    _save_login(config.token_path(account), token_data)
 
     return email
 

@@ -11,7 +11,7 @@ README.md's Install section for the full upgrade details, the
 `~/.local/bin`-on-PATH note, and the release-feed pointer):
 
 ```sh
-uv tool install git+https://github.com/gabaum10/gdocs-md@v0.1.1
+uv tool install git+https://github.com/gabaum10/gdocs-md@v0.1.2
 ```
 
 Requires `pandoc` >= 2.11.2 on PATH for `create` and `update --replace-all`
@@ -334,6 +334,46 @@ forcing a narrower scope list onto a refresh request has produced
 tooling that reads `token.json` directly: don't reconstruct
 `google.oauth2.credentials.Credentials` with a hardcoded scope list for a
 refresh. Read the file's own `scopes` field.
+
+## Sharing the token file
+
+`<credentials_dir>/<account>/token.json` may be read and refreshed by other
+tools as well as this one. `gdocs-md` writes it as follows, and another
+tool that writes it should do the same:
+
+- **Lock.** Take an exclusive `flock` on `<real path of token.json>.lock`
+  (symlinks resolved, `.lock` appended; created `0600`) around a refresh
+  and its save, and around a login's save. Wait a bounded time (10s here),
+  then warn and carry on without it: a stuck holder costs a second
+  refresh, not a failed call.
+- **Adopt before refreshing.** Under the lock, re-read the file. If it
+  holds a different, unexpired `token` for the same `refresh_token` and
+  `client_id`, use that and don't refresh.
+- **Save only what you own.** After a refresh, re-read and change only
+  `token`, `refresh_token` and `expiry`. If `refresh_token` or `client_id`
+  changed while the refresh was in flight, someone logged in again: leave
+  the file alone.
+- **A login wins.** `auth login` overwrites the fields it writes (`token`,
+  `refresh_token`, `token_uri`, `client_id`, `client_secret`, `scopes`,
+  `expiry`) and keeps any others.
+- **Replace, don't rewrite.** Write a temp file beside the real file and
+  rename it over. A symlinked `token.json` stays a symlink, and the file
+  keeps its mode and group (a new one is `0600`). A group-readable file is
+  fine. If the process isn't in the file's group it can't keep it: the save
+  goes ahead under the process's own group, with a warning, and the mode's
+  group bits then apply to that group.
+- **`expiry` is UTC.** Written with no suffix; a time with `Z` or an offset
+  is converted to UTC when read.
+- **Leftovers.** A save that is killed can leave a `.token-*.tmp` file,
+  which holds the refresh token. A later refresh deletes any older than an
+  hour.
+
+A lock that can't be opened (an unwritable folder, say) and a refresh that
+can't be saved are warnings on stderr, never a failed call. `auth login` is
+the exception for the second: if the new grant can't be saved, it fails.
+
+Windows has no `flock`: there, every refresh and login warns that it is
+going ahead without the lock.
 
 ## Config file
 
