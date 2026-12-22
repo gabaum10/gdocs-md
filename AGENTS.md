@@ -355,13 +355,17 @@ tool that writes it should do the same:
   the file alone.
 - **A login wins.** `auth login` overwrites the fields it writes (`token`,
   `refresh_token`, `token_uri`, `client_id`, `client_secret`, `scopes`,
-  `expiry`) and keeps any others.
+  `expiry`) and keeps any others. `auth login` asks only for this tool's
+  own scopes, so logging in here over a file another tool shares can take
+  that tool's access away.
 - **Replace, don't rewrite.** Write a temp file beside the real file and
   rename it over. A symlinked `token.json` stays a symlink, and the file
   keeps its mode and group (a new one is `0600`). A group-readable file is
-  fine. If the process isn't in the file's group it can't keep it: the save
-  goes ahead under the process's own group, with a warning, and the mode's
-  group bits then apply to that group.
+  fine. If the process can't keep the group (it isn't a member, say), the
+  save goes ahead with the group bits cleared, and a warning. A refresh
+  won't change the file's owner; `auth login` will, with a warning. ACLs
+  are not kept: with one present, the mode's group bits are the ACL mask,
+  and the new file can give its group more than the ACL did.
 - **`expiry` is UTC.** Written with no suffix; a time with `Z` or an offset
   is converted to UTC when read.
 - **Leftovers.** A save that is killed can leave a `.token-*.tmp` file,

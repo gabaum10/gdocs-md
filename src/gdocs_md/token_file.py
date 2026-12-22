@@ -3,7 +3,8 @@
 Another tool may share the file, so what happens here is a contract with
 it (AGENTS.md, "Sharing the token file"): an exclusive `flock` on
 `<real path of token.json>.lock`, and a save that replaces the file in one
-step without changing who can read it.
+step, keeping its owner, group and mode where the process is allowed to
+(see `_match_access`; ACLs are not kept).
 
 Standard library only, so `auth` can import it without loading google-auth.
 """
@@ -121,21 +122,39 @@ def sweep_stale_temps(token_path: Path) -> None:
 
 def _match_access(fd: int, before, require_same_owner: bool) -> None:
     """Give the new file the owner, group and mode of the one it replaces,
-    or 0600 if there is none."""
+    or 0600 if there is none.
+
+    If the group can't be kept, the group bits are cleared rather than
+    handed to whatever group the new file has. An owner that can't be kept
+    raises when `require_same_owner`; otherwise the file becomes this
+    process's.
+
+    Only the mode is carried over, not ACLs or extended attributes. On a
+    file that had an ACL, the mode's group bits are the ACL mask, so the new
+    file can give its group more access than the old ACL did.
+    """
+    mode = 0o600 if before is None else stat.S_IMODE(before.st_mode)
     if before is not None and hasattr(os, "fchown"):
         try:
             os.fchown(fd, before.st_uid, before.st_gid)
-        except PermissionError:
+        except OSError:  # EPERM, or EINVAL for an id a user namespace can't map
             now = os.fstat(fd)
-            if now.st_uid == before.st_uid:
-                # A group this process isn't in. The save still matters more.
-                warn(f"Saving the token file, but cannot keep group {before.st_gid}; it now has group {now.st_gid}.")
-            elif require_same_owner:
-                raise
-            else:
+            if now.st_uid != before.st_uid:
+                if require_same_owner:
+                    raise
                 warn("The token file belonged to another user; the new one belongs to you.")
+                # The owner being refused doesn't mean the group is.
+                with contextlib.suppress(OSError):
+                    os.fchown(fd, -1, before.st_gid)
+                now = os.fstat(fd)
+            if now.st_gid != before.st_gid:
+                mode &= ~stat.S_IRWXG
+                warn(
+                    f"Saving the token file, but cannot keep group {before.st_gid}; "
+                    f"the new file gives group {now.st_gid} no access."
+                )
     if hasattr(os, "fchmod"):
-        os.fchmod(fd, 0o600 if before is None else stat.S_IMODE(before.st_mode))
+        os.fchmod(fd, mode)
 
 
 def write_token(token_path: Path, data: dict, *, require_same_owner: bool = True) -> None:

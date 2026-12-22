@@ -18,7 +18,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A refresh started by the HTTP transport (on a 401) was never saved.
 - A save replaced a symlinked `token.json` with a regular file, and reset
   its mode to `0600` and its group to the process's own. The link, mode and
-  group are now kept; a new file is still created `0600`.
+  group are now kept; a new file is still created `0600`. Where the group
+  can't be kept, the new file has no group permissions, and a warning says
+  so. ACLs are not kept.
 - An `expiry` carrying a timezone offset was converted to local time, not
   UTC, and one ending in `Z` was ignored on Python 3.10.
 
